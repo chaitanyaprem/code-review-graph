@@ -110,6 +110,8 @@ EXTENSION_TO_LANGUAGE: dict[str, str] = {
     ".zsh": "bash",
     ".ex": "elixir",
     ".exs": "elixir",
+    ".nim": "nim",
+    ".nims": "nim",
     ".ipynb": "notebook",
 }
 
@@ -155,6 +157,9 @@ _CLASS_TYPES: dict[str, list[str]] = {
     # identifier is literally "defmodule". Dispatched via
     # _extract_elixir_constructs to avoid matching every ``call`` here.
     "elixir": [],
+    # Nim: type_declaration lives inside type_section; name is extracted
+    # by drilling into type_symbol_declaration.
+    "nim": ["type_declaration"],
 }
 
 _FUNCTION_TYPES: dict[str, list[str]] = {
@@ -199,6 +204,13 @@ _FUNCTION_TYPES: dict[str, list[str]] = {
     # Elixir: def/defp/defmacro are all ``call`` nodes whose first
     # identifier matches. Dispatched via _extract_elixir_constructs.
     "elixir": [],
+    # Nim: proc, func, method, iterator, converter, template, macro.
+    # Anonymous proc_expression nodes are excluded (no name).
+    "nim": [
+        "proc_declaration", "func_declaration", "method_declaration",
+        "iterator_declaration", "converter_declaration",
+        "template_declaration", "macro_declaration",
+    ],
 }
 
 _IMPORT_TYPES: dict[str, list[str]] = {
@@ -233,6 +245,11 @@ _IMPORT_TYPES: dict[str, list[str]] = {
     # Elixir: alias/import/require/use are all ``call`` nodes —
     # handled in _extract_elixir_constructs.
     "elixir": [],
+    # Nim: import, from-import, include, export
+    "nim": [
+        "import_statement", "import_from_statement",
+        "include_statement", "export_statement",
+    ],
 }
 
 _CALL_TYPES: dict[str, list[str]] = {
@@ -268,6 +285,8 @@ _CALL_TYPES: dict[str, list[str]] = {
     # _extract_elixir_constructs which filters out def/defmodule/alias/etc.
     # before treating what's left as a real call.
     "elixir": [],
+    # Nim: regular calls (including generic calls with bracket_expression)
+    "nim": ["call"],
 }
 
 # Patterns that indicate a test function
@@ -2715,6 +2734,15 @@ class CodeParser:
 
             target_type = target.type
 
+            # Nim: type_declaration nodes live inside type_section; drill in.
+            if language == "nim" and target_type == "type_section":
+                for inner in target.children:
+                    if inner.type in class_types:
+                        name = self._get_name(inner, language, "class")
+                        if name:
+                            defined_names.add(name)
+                continue
+
             # R: function names live on the left side of binary_operator
             if language == "r" and target_type == "binary_operator":
                 r_children = target.children
@@ -3168,6 +3196,34 @@ class CodeParser:
                 if child.type == "identifier":
                     return child.text.decode("utf-8", errors="replace")
 
+        # Nim: exported symbols wrap the identifier with a ``*`` sibling;
+        # type_declaration names live inside type_symbol_declaration.
+        if language == "nim":
+            if node.type == "type_declaration":
+                for child in node.children:
+                    if child.type == "type_symbol_declaration":
+                        for sub in child.children:
+                            if sub.type == "identifier":
+                                return sub.text.decode("utf-8", errors="replace")
+                            # exported type: type Foo* = ...
+                            if sub.type == "exported_symbol":
+                                for inner in sub.children:
+                                    if inner.type == "identifier":
+                                        return inner.text.decode(
+                                            "utf-8", errors="replace",
+                                        )
+                return None
+            # proc/func/method/iterator/converter/template/macro: name
+            # is either a bare identifier or exported_symbol > identifier.
+            for child in node.children:
+                if child.type == "exported_symbol":
+                    for sub in child.children:
+                        if sub.type == "identifier":
+                            return sub.text.decode("utf-8", errors="replace")
+                    return None
+                if child.type == "identifier":
+                    return child.text.decode("utf-8", errors="replace")
+            return None
         # Bash function_definition: ``foo() { ... }`` — tree-sitter-bash
         # stores the function name as a ``word`` child, which the generic
         # loop below doesn't recognize.
@@ -3232,6 +3288,7 @@ class CodeParser:
             param_types = (
                 "parameters", "formal_parameters",
                 "parameter_list", "formal_parameter_list",
+                "parameter_declaration_list",  # Nim
             )
             if child.type in param_types:
                 return child.text.decode("utf-8", errors="replace")
@@ -3249,7 +3306,10 @@ class CodeParser:
     def _get_return_type(self, node, language: str, source: bytes) -> Optional[str]:
         """Extract return type annotation if present."""
         for child in node.children:
-            if child.type in ("type", "return_type", "type_annotation", "return_type_definition"):
+            if child.type in (
+                "type", "return_type", "type_annotation",
+                "return_type_definition", "type_expression",  # Nim
+            ):
                 return child.text.decode("utf-8", errors="replace")
         # Python: look for -> annotation
         if language == "python":
@@ -3324,6 +3384,21 @@ class CodeParser:
                                     for f in field_node.children:
                                         if f.type == "type_identifier":
                                             bases.append(f.text.decode("utf-8", errors="replace"))
+        elif language == "nim":
+            # type Dog = object of Animal → drill into object_declaration
+            for child in node.children:
+                if child.type == "object_declaration":
+                    found_of = False
+                    for sub in child.children:
+                        if sub.type == "of":
+                            found_of = True
+                        elif found_of and sub.type == "type_expression":
+                            for ident in sub.children:
+                                if ident.type == "identifier":
+                                    bases.append(
+                                        ident.text.decode("utf-8", errors="replace"),
+                                    )
+                            break
         elif language == "dart":
             # class Foo extends Bar with Mixin implements Iface { ... }
             # AST: superclass contains type_identifier (base) and mixins (with clause);
@@ -3439,6 +3514,28 @@ class CodeParser:
                 match = re.search(r"""['"](.*?)['"]""", text)
                 if match:
                     imports.append(match.group(1))
+        elif language == "nim":
+            # import strutils / from os import walkDir / include helpers / export mymod
+            # All share: keyword > expression_list > identifier(s)
+            # import_from_statement also has a leading module identifier
+            if node.type == "import_from_statement":
+                # from <module> import <names> — record the module
+                for child in node.children:
+                    if child.type == "identifier":
+                        imports.append(child.text.decode("utf-8", errors="replace"))
+                        break
+            else:
+                for child in node.children:
+                    if child.type == "expression_list":
+                        for sub in child.children:
+                            if sub.type == "identifier":
+                                imports.append(
+                                    sub.text.decode("utf-8", errors="replace"),
+                                )
+                            elif sub.type == "infix_expression":
+                                # import pkg / submodule
+                                text = sub.text.decode("utf-8", errors="replace")
+                                imports.append(text.replace(" ", ""))
         elif language == "dart":
             # import 'dart:async' or import 'package:flutter/material.dart'
             # Node structure: import_or_export > library_import > import_specification
@@ -3466,6 +3563,21 @@ class CodeParser:
             return None
 
         first = node.children[0]
+
+        # Nim: call node may have bracket_expression for generic calls like
+        # newSeq[int](10) or dot_expression for method calls like obj.method().
+        if language == "nim":
+            target = first
+            # Unwrap bracket_expression to reach the actual callee
+            if target.type == "bracket_expression" and target.children:
+                target = target.children[0]
+            if target.type == "identifier":
+                return target.text.decode("utf-8", errors="replace")
+            if target.type == "dot_expression":
+                for child in reversed(target.children):
+                    if child.type == "identifier":
+                        return child.text.decode("utf-8", errors="replace")
+            return None
 
         # Scala: instance_expression (new Foo(...)) – extract the type name
         if node.type == "instance_expression":
