@@ -1153,3 +1153,97 @@ class TestElixirParsing:
         }
         assert any(t.endswith("::Calculator.add") for t in function_targets)
         assert any(t.endswith("::Calculator.compute") for t in function_targets)
+
+
+class TestNimParsing:
+    """Nim language parsing — proc/func/method/iterator/converter/template/macro,
+    type declarations with inheritance, and import/from/include/export."""
+
+    def setup_method(self):
+        self.parser = CodeParser()
+        self.nodes, self.edges = self.parser.parse_file(FIXTURES / "sample.nim")
+
+    def test_detects_language(self):
+        assert self.parser.detect_language(Path("main.nim")) == "nim"
+        assert self.parser.detect_language(Path("config.nims")) == "nim"
+
+    def test_nodes_have_nim_language(self):
+        for n in self.nodes:
+            assert n.language == "nim"
+
+    def test_finds_type_declarations_as_classes(self):
+        classes = {n.name for n in self.nodes if n.kind == "Class"}
+        assert "Animal" in classes
+        assert "Dog" in classes
+        assert "Color" in classes
+        assert "Printable" in classes
+
+    def test_object_inheritance(self):
+        inherits = [e for e in self.edges if e.kind == "INHERITS"]
+        pairs = {(e.source.split("::")[-1], e.target) for e in inherits}
+        assert ("Dog", "Animal") in pairs
+        assert ("Animal", "RootObj") in pairs
+
+    def test_finds_all_callable_kinds(self):
+        funcs = {n.name for n in self.nodes if n.kind in ("Function", "Test")}
+        # proc
+        assert "greet" in funcs
+        assert "main" in funcs
+        # func
+        assert "add" in funcs
+        # method
+        assert "speak" in funcs
+        # iterator
+        assert "items" in funcs
+        # converter
+        assert "toInt" in funcs
+        # template
+        assert "withFile" in funcs
+        # macro
+        assert "generateProc" in funcs
+
+    def test_exported_symbol_unwrapping(self):
+        """Exported procs (proc greet*) should have names without the ``*``."""
+        funcs = {n.name for n in self.nodes if n.kind in ("Function", "Test")}
+        assert "greet" in funcs
+        assert "greet*" not in funcs
+
+    def test_params_extracted(self):
+        func_map = {n.name: n for n in self.nodes if n.kind in ("Function", "Test")}
+        assert func_map["greet"].params is not None
+        assert "name" in func_map["greet"].params
+
+    def test_return_type_extracted(self):
+        func_map = {n.name: n for n in self.nodes if n.kind in ("Function", "Test")}
+        assert func_map["greet"].return_type is not None
+        assert "string" in func_map["greet"].return_type
+        assert func_map["add"].return_type is not None
+        assert "int" in func_map["add"].return_type
+
+    def test_imports(self):
+        imports = [e for e in self.edges if e.kind == "IMPORTS_FROM"]
+        targets = {e.target for e in imports}
+        assert "strutils" in targets
+        assert "os" in targets
+        assert "helpers" in targets
+        assert "mymodule" in targets
+
+    def test_calls_inside_functions(self):
+        calls = [e for e in self.edges if e.kind == "CALLS"]
+        targets = {e.target for e in calls}
+        # main() calls greet, add, echo, Dog, speak, newSeq, len
+        assert any(t.endswith("::greet") or t == "greet" for t in targets)
+        assert any(t.endswith("::add") or t == "add" for t in targets)
+        assert "echo" in targets
+
+    def test_detects_test_function(self):
+        tests = [n for n in self.nodes if n.kind == "Test"]
+        test_names = {n.name for n in tests}
+        assert "test_greet" in test_names
+
+    def test_contains_edges(self):
+        contains = [e for e in self.edges if e.kind == "CONTAINS"]
+        targets = {e.target for e in contains}
+        assert any(t.endswith("::greet") for t in targets)
+        assert any(t.endswith("::main") for t in targets)
+        assert any(t.endswith("::Animal") for t in targets)
